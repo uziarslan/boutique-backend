@@ -9,10 +9,12 @@ import logger from '../utils/logger.js';
 const DEFAULT_ACCOUNTS = [
   { code: '1001', name: 'Cash and Bank', type: 'asset', subType: 'currentAsset', normalBalance: 'debit' },
   { code: '1100', name: 'Accounts Receivable', type: 'asset', subType: 'currentAsset', normalBalance: 'debit' },
+  { code: '1112', name: 'Courier COD Receivable', type: 'asset', subType: 'currentAsset', normalBalance: 'debit' },
   { code: '1111', name: 'Shopify Clearing', type: 'asset', subType: 'currentAsset', normalBalance: 'debit' },
   { code: '1200', name: 'Inventory', type: 'asset', subType: 'currentAsset', normalBalance: 'debit' },
   { code: '2001', name: 'Accounts Payable', type: 'liability', subType: 'accountsPayable', normalBalance: 'credit' },
   { code: '2100', name: 'Accrued Expenses', type: 'liability', subType: 'currentLiability', normalBalance: 'credit' },
+  { code: '2102', name: 'Customer Delivery Advances', type: 'liability', subType: 'currentLiability', normalBalance: 'credit' },
   { code: '2300', name: 'Sales Tax Payable', type: 'liability', subType: 'currentLiability', normalBalance: 'credit' },
   { code: '3001', name: 'Owner Equity', type: 'equity', subType: 'ownersEquity', normalBalance: 'credit' },
   { code: '3002', name: 'Retained Earnings', type: 'equity', subType: 'retainedEarnings', normalBalance: 'credit' },

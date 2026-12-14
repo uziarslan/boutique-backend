@@ -1,4 +1,4 @@
-import { ACCESS_TOKEN_EXPIRES_IN } from './authTokens.js';
+import { ACCESS_TOKEN_EXPIRES_IN, getRefreshTokenLifetimeSeconds } from './authTokens.js';
 
 const REQUIRED_VARS = [
   'MONGO_URI',
@@ -53,7 +53,7 @@ export const env = {
   JWT_SECRET: process.env.JWT_SECRET,
   JWT_REFRESH_SECRET: process.env.JWT_REFRESH_SECRET,
   JWT_EXPIRES_IN: ACCESS_TOKEN_EXPIRES_IN,
-  JWT_REFRESH_EXPIRES_IN: process.env.JWT_REFRESH_EXPIRES_IN,
+  JWT_REFRESH_EXPIRES_IN: getRefreshTokenLifetimeSeconds(),
   PORT: parseInt(process.env.PORT, 10) || 5000,
   CLIENT_URL: process.env.CLIENT_URL,
   NODE_ENV: process.env.NODE_ENV,

@@ -377,6 +377,7 @@ export const postSale = async (transaction, _items = [], opts = {}) => {
   const delivery    = round2(transaction.deliveryChargeAmount || 0);
   const cogs        = round2(opts.costOfGoodsSold ?? transaction.costOfGoodsSold ?? 0);
   const storeCredit = round2(opts.storeCreditAmount ?? transaction.storeCreditRedeemed ?? 0);
+  const deliveryAdvance = round2(opts.deliveryAdvanceAmount || 0);
   const isFoodPanda = transaction.paymentMethod === 'foodpanda';
   const isOnlineTransfer = transaction.paymentMethod === 'online-transfer';
   const isShopify = transaction.paymentMethod === 'shopify';
@@ -389,6 +390,7 @@ export const postSale = async (transaction, _items = [], opts = {}) => {
   const codes = [debitAccountCode, '4001'];
   if (redemption > 0) codes.push('2200');
   if (storeCredit > 0) codes.push('2201');
+  if (deliveryAdvance > 0) codes.push('2102');
   if (discount > 0)   codes.push('4007');
   if (service > 0)    codes.push('4005');
   if (tax > 0)        codes.push('2300');
@@ -399,7 +401,7 @@ export const postSale = async (transaction, _items = [], opts = {}) => {
   const debitLines = [];
   const creditLines = [];
 
-  const externalTender = round2(Math.max(0, totalAmount - storeCredit));
+  const externalTender = round2(Math.max(0, totalAmount - storeCredit - deliveryAdvance));
   if (externalTender > 0) {
     const debitNotes = isFoodPanda
       ? `Food Panda Receivable — ${transaction.transactionNumber}`
@@ -412,6 +414,7 @@ export const postSale = async (transaction, _items = [], opts = {}) => {
   }
   if (redemption > 0)  debitLines.push({ account: accounts['2200']._id, debit: redemption, credit: 0, notes: `Rewards points redeemed — ${transaction.transactionNumber}` });
   if (storeCredit > 0) debitLines.push({ account: accounts['2201']._id, debit: storeCredit, credit: 0, notes: `Store credit redeemed — ${transaction.storeCreditCode || transaction.transactionNumber}` });
+  if (deliveryAdvance > 0) debitLines.push({ account: accounts['2102']._id, debit: deliveryAdvance, credit: 0, notes: `Clear customer delivery advances — ${transaction.transactionNumber}` });
   if (discount > 0)    debitLines.push({ account: accounts['4007']._id, debit: discount, credit: 0, notes: `Discount — ${transaction.transactionNumber}` });
   if (cogs > 0) debitLines.push({ account: accounts['5001']._id, debit: cogs, credit: 0, notes: `Cost of goods sold — ${transaction.transactionNumber}` });
 
@@ -453,6 +456,82 @@ export const postSale = async (transaction, _items = [], opts = {}) => {
     `total: ${totalAmount} revenue: ${salesRevenue} tax: ${tax} service: ${service} delivery: ${delivery} discount: ${discount} redemption: ${redemption}`
   );
 
+  return entry;
+};
+
+// Delivery deposits are liabilities until the boutique completes the sale.
+// COD is recorded as a courier receivable because the rider collects it from
+// the customer and remits it to the boutique later.
+export const postRetailDeliveryPayment = async ({ transaction, payment, createdBy, session = null }) => {
+  const amount = round2(payment.amount || 0);
+  if (amount <= 0) return null;
+  const debitCode = payment.method === 'cod' ? '1112' : '1001';
+  const accounts = await getAccounts(debitCode, '2102');
+  const methodLabel = payment.method === 'cod' ? 'COD collected by courier'
+    : payment.method === 'online-transfer' ? 'Online transfer received'
+      : 'Cash received';
+  const entry = new JournalEntry({
+    date: payment.receivedAt || new Date(),
+    description: `Delivery order payment — ${transaction.transactionNumber}`,
+    sourceNumber: transaction.transactionNumber,
+    sourcePath: `/reports/sales-transactions?order=${transaction._id}`,
+    lines: [
+      { account: accounts[debitCode]._id, debit: amount, credit: 0, notes: `${methodLabel} — ${transaction.transactionNumber}` },
+      { account: accounts['2102']._id, debit: 0, credit: amount, notes: `Customer advance — ${transaction.transactionNumber}` },
+    ],
+    sourceModule: 'pos',
+    sourceId: transaction._id,
+    outlet: transaction.outlet,
+    status: 'posted',
+    createdBy: createdBy || null,
+  });
+  await entry.save(session ? { session } : undefined);
+  return entry;
+};
+
+export const postRetailDeliveryStoreCredit = async ({ transaction, amount, createdBy, session = null }) => {
+  const value = round2(amount || 0);
+  if (value <= 0) return null;
+  const accounts = await getAccounts('2201', '2102');
+  const entry = new JournalEntry({
+    date: new Date(),
+    description: `Store credit applied to delivery order — ${transaction.transactionNumber}`,
+    sourceNumber: transaction.transactionNumber,
+    sourcePath: `/reports/sales-transactions?order=${transaction._id}`,
+    lines: [
+      { account: accounts['2201']._id, debit: value, credit: 0, notes: `Redeem store credit — ${transaction.storeCreditCode || transaction.transactionNumber}` },
+      { account: accounts['2102']._id, debit: 0, credit: value, notes: `Customer delivery advance — ${transaction.transactionNumber}` },
+    ],
+    sourceModule: 'pos',
+    sourceId: transaction._id,
+    outlet: transaction.outlet,
+    status: 'posted',
+    createdBy: createdBy || null,
+  });
+  await entry.save(session ? { session } : undefined);
+  return entry;
+};
+
+export const postCourierCodSettlement = async ({ transaction, amount, createdBy, session = null }) => {
+  const value = round2(amount || 0);
+  if (value <= 0) return null;
+  const accounts = await getAccounts('1001', '1112');
+  const entry = new JournalEntry({
+    date: new Date(),
+    description: `Courier COD remittance — ${transaction.transactionNumber}`,
+    sourceNumber: transaction.transactionNumber,
+    sourcePath: `/reports/sales-transactions?order=${transaction._id}`,
+    lines: [
+      { account: accounts['1001']._id, debit: value, credit: 0, notes: `Courier remittance received — ${transaction.transactionNumber}` },
+      { account: accounts['1112']._id, debit: 0, credit: value, notes: `Clear COD receivable — ${transaction.transactionNumber}` },
+    ],
+    sourceModule: 'pos',
+    sourceId: transaction._id,
+    outlet: transaction.outlet,
+    status: 'posted',
+    createdBy: createdBy || null,
+  });
+  await entry.save(session ? { session } : undefined);
   return entry;
 };
 

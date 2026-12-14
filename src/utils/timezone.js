@@ -63,6 +63,47 @@ export const endOfLocalDayUtc = (dateStr, tz) => {
   return new Date(nextStart.getTime() - 1);
 };
 
+// UTC instant for a local wall-clock time. Used for outlet business-day
+// boundaries that begin or end across midnight.
+export const localDateTimeUtc = (dateStr, timeStr, tz) => {
+  const [y, m, d] = String(dateStr).slice(0, 10).split('-').map(Number);
+  const [hour = 0, minute = 0, second = 0] = String(timeStr || '00:00').split(':').map(Number);
+  const guess = Date.UTC(y, (m || 1) - 1, d || 1, hour, minute, second, 0);
+  let offset = tzOffsetMinutes(tz, new Date(guess));
+  let utc = guess - offset * 60000;
+  const refinedOffset = tzOffsetMinutes(tz, new Date(utc));
+  if (refinedOffset !== offset) utc = guess - refinedOffset * 60000;
+  return new Date(utc);
+};
+
+const shiftLocalDate = (dateStr, days) => {
+  const date = new Date(`${String(dateStr).slice(0, 10)}T00:00:00.000Z`);
+  date.setUTCDate(date.getUTCDate() + days);
+  return date.toISOString().slice(0, 10);
+};
+
+// Create a createdAt range for business-date values. Same-day outlet windows
+// retain calendar-day semantics; overnight and 24-hour shifted windows use
+// the configured start/end times around midnight.
+export const localBusinessDateRange = (from, to, clock) => {
+  const timezone = clock?.timezone || DEFAULT_TZ;
+  const start = clock?.businessDayStart || '00:00';
+  const end = clock?.businessDayEnd || start;
+  const [startHour, startMinute] = start.split(':').map(Number);
+  const [endHour, endMinute] = end.split(':').map(Number);
+  const startMinutes = startHour * 60 + startMinute;
+  const endMinutes = endHour * 60 + endMinute;
+  const shifted = startMinutes > endMinutes || (startMinutes === endMinutes && startMinutes > 0);
+  const range = {};
+  if (from) range.$gte = shifted
+    ? localDateTimeUtc(from, start, timezone)
+    : startOfLocalDayUtc(from, timezone);
+  if (to) range.$lte = shifted
+    ? new Date(localDateTimeUtc(shiftLocalDate(to, 1), end, timezone).getTime() - 1)
+    : endOfLocalDayUtc(to, timezone);
+  return range;
+};
+
 // Build a Mongo createdAt range filter ({$gte,$lte}) from local 'YYYY-MM-DD'
 // from/to strings interpreted in `tz`. When neither is given, defaults to the
 // local TODAY in `tz`.

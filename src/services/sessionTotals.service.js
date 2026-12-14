@@ -220,17 +220,49 @@ export const getSessionTotals = async (sessions) => {
       cashRefundAmount: { $sum: { $cond: [{ $eq: ['$refundMethod', 'cash'] }, '$refundAmount', 0] } },
     } },
   ]);
+  const deliveryReceipts = await SaleTransaction.aggregate([
+    { $unwind: { path: '$deliveryPayments', preserveNullAndEmptyArrays: false } },
+    { $match: { 'deliveryPayments.session': { $in: sessions.map((session) => session._id) } } },
+    { $group: {
+      _id: '$deliveryPayments.session',
+      cashSales: { $sum: { $cond: [{ $eq: ['$deliveryPayments.method', 'cash'] }, '$deliveryPayments.amount', 0] } },
+      onlineTransferSales: { $sum: { $cond: [{ $eq: ['$deliveryPayments.method', 'online-transfer'] }, '$deliveryPayments.amount', 0] } },
+    } },
+  ]);
+  const codRemittances = await SaleTransaction.aggregate([
+    { $unwind: { path: '$deliveryCodSettlements', preserveNullAndEmptyArrays: false } },
+    { $match: { 'deliveryCodSettlements.session': { $in: sessions.map((session) => session._id) } } },
+    { $group: { _id: '$deliveryCodSettlements.session', cashSales: { $sum: '$deliveryCodSettlements.amount' } } },
+  ]);
+  const receiptBySession = new Map();
+  for (const row of [...deliveryReceipts, ...codRemittances]) {
+    const key = String(row._id);
+    const current = receiptBySession.get(key) || { cashSales: 0, onlineTransferSales: 0 };
+    current.cashSales += Number(row.cashSales || 0);
+    current.onlineTransferSales += Number(row.onlineTransferSales || 0);
+    receiptBySession.set(key, current);
+  }
   const returnAggregates = new Map(returns.map((row) => [String(row._id), row]));
   const aggregates = new Map(rows.map((row) => {
     const ret = returnAggregates.get(String(row._id));
+    const receipts = receiptBySession.get(String(row._id)) || {};
     return [String(row._id), {
       ...row,
+      cashSales: round2(Number(row.cashSales || 0) + Number(receipts.cashSales || 0)),
+      onlineTransferSales: round2(Number(row.onlineTransferSales || 0) + Number(receipts.onlineTransferSales || 0)),
       totalRefunds: round2(Number(row.totalRefunds || 0) + Number(ret?.returnAmount || 0)),
       refundedCash: round2(Number(row.refundedCash || 0) + Number(ret?.cashRefundAmount || 0)),
     }];
   }));
   for (const [id, ret] of returnAggregates) {
     if (!aggregates.has(id)) aggregates.set(id, { totalRefunds: ret.returnAmount, refundedCash: ret.cashRefundAmount });
+  }
+  for (const [id, receipts] of receiptBySession) {
+    if (!aggregates.has(id)) aggregates.set(id, receipts);
+    else if (!rows.some((row) => String(row._id) === id)) {
+      const current = aggregates.get(id);
+      aggregates.set(id, { ...current, cashSales: receipts.cashSales, onlineTransferSales: receipts.onlineTransferSales });
+    }
   }
   return new Map(sessions.map((session) => [
     String(session._id),

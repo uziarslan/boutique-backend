@@ -161,7 +161,6 @@ const riderTrackingSchema = new mongoose.Schema(
     staleAfterSeconds: { type: Number, min: 30, max: 900, default: 120 },
     // Optional operational report. Off by default so outlets that do not rate
     // riders keep their current screens and workflow unchanged.
-    performanceEnabled: { type: Boolean, default: false },
   },
   { _id: false },
 );
@@ -206,6 +205,7 @@ const outletSchema = new mongoose.Schema(
       default: '00:00',
       match: [/^([01]\d|2[0-3]):([0-5]\d)$/, 'Business day end must be HH:mm.'],
     },
+    retailExchangeWindowDays: { type: Number, min: 0, max: 3650, default: 30 },
     isActive: {
       type: Boolean,
       default: true,

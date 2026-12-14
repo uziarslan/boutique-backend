@@ -276,13 +276,12 @@ export const getSalesKdsCancellationStates = async (sales, outletId, tenant) => 
 // Only the authenticated KDS controller can set the trusted kitchen flag.
 // Client request bodies and cashier/owner roles cannot bypass this rule.
 export const assertPosCancellationAllowed = async (sale, tenant, { fromKitchen = false } = {}) => {
-  if (fromKitchen) return;
-  const kds = await getSaleKdsCancellationState(sale, tenant);
-  if (!kds?.cancellationRequiresKitchen) return;
-  const code = 'KDS_CANCELLATION_REQUIRED';
-  throw Object.assign(new Error('Kitchen has accepted this order. Cancel it from KDS so kitchen staff can confirm whether it was prepared.'), {
-    statusCode: 409, code, syncCode: code,
-  });
+  // Boutique orders are cancelled from POS/management; no kitchen display
+  // confirmation is required. Keep this compatibility helper while legacy
+  // POS mutation paths are being retired.
+  void sale;
+  void tenant;
+  void fromKitchen;
 };
 
 export const syncKdsCancellation = async ({

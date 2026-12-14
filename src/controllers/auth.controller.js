@@ -22,7 +22,7 @@ import {
 } from '../db/connections.js';
 import { runWithTenant } from '../db/tenantContext.js';
 import seedAccounts from '../accounting/seedAccounts.js';
-import { ACCESS_TOKEN_EXPIRES_IN } from '../config/authTokens.js';
+import { ACCESS_TOKEN_EXPIRES_IN, getRefreshTokenLifetimeSeconds } from '../config/authTokens.js';
 
 const REFRESH_COOKIE = 'refreshToken';
 
@@ -47,7 +47,7 @@ const baseCookieOptions = () => {
 
 const cookieOptions = () => ({
   ...baseCookieOptions(),
-  maxAge: 7 * 24 * 60 * 60 * 1000,
+  maxAge: getRefreshTokenLifetimeSeconds() * 1000,
 });
 
 // ─── Token helpers (tenant slug now lives in the JWT) ────────────────────────
@@ -70,7 +70,7 @@ const signRefresh = (user, tenantSlug) =>
   jwt.sign(
     { id: user._id, tenantSlug },
     process.env.JWT_REFRESH_SECRET,
-    { expiresIn: process.env.JWT_REFRESH_EXPIRES_IN }
+    { expiresIn: getRefreshTokenLifetimeSeconds() }
   );
 
 // Permissions an owner can never lose, regardless of stored overrides.

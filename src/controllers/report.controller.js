@@ -1877,6 +1877,11 @@ export const getSalesTransactionById = async (req, res) => {
     .populate('customer', 'name phone')
     .populate('outlet', 'name')
     .populate('assignedRider', 'name')
+    .populate({
+      path: 'items.retailVariant',
+      select: 'sku title options product',
+      populate: { path: 'product', select: 'title imageUrl' },
+    })
     .lean();
   if (!transaction) {
     return res.status(404).json({ success: false, message: 'Sales transaction not found.' });

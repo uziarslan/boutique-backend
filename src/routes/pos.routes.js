@@ -72,8 +72,8 @@ import {
   logMyTransactionAsWaste,
   getTransactionsBySession,
 } from '../controllers/sale.controller.js';
-import { processRetailSale, syncRetailOfflineSales } from '../controllers/retailPos.controller.js';
-import { getRetailSaleReturnable, processRetailReturn, getStoreCredit } from '../controllers/retailReturns.controller.js';
+import { processRetailSale, syncRetailOfflineSales, createRetailDeliveryOrder, listRetailDeliveryOrders, addRetailDeliveryPayment, completeRetailDeliveryOrder, settleRetailDeliveryCod } from '../controllers/retailPos.controller.js';
+import { getRetailSaleReturnable, processRetailReturn, processRetailExchange, getStoreCredit } from '../controllers/retailReturns.controller.js';
 import {
   validate,
   saleSchema,
@@ -99,9 +99,15 @@ router.get('/menu/:outletId',              protect, getPOSMenu);
 // Boutique variant checkout uses the same cashier/session identity while
 // keeping finished-goods stock separate from restaurant recipes and Kitchen.
 router.post('/retail-sale', protect, allowRoleOrPermission(['cashier'], 'pos.sale'), processRetailSale);
+router.post('/retail-delivery-orders', protect, allowRoleOrPermission(['cashier'], 'pos.sale'), createRetailDeliveryOrder);
+router.get('/retail-delivery-orders', protect, allowRoleOrPermission(['cashier'], 'pos.sale'), listRetailDeliveryOrders);
+router.post('/retail-delivery-orders/:id/payments', protect, allowRoleOrPermission(['cashier'], 'pos.sale'), addRetailDeliveryPayment);
+router.post('/retail-delivery-orders/:id/complete', protect, allowRoleOrPermission(['cashier'], 'pos.sale'), completeRetailDeliveryOrder);
+router.post('/retail-delivery-orders/:id/cod-remittance', protect, allowRoleOrPermission(['cashier'], 'pos.sale'), settleRetailDeliveryCod);
 router.post('/retail-sync-offline', protect, allowRoleOrPermission(['cashier'], 'pos.sale'), syncRetailOfflineSales);
 router.get('/retail-returnable', protect, allowRoleOrPermission(['cashier', 'owner', 'financeManager'], 'pos.sale'), getRetailSaleReturnable);
 router.post('/retail-returns', protect, allowRoleOrPermission(['cashier', 'owner', 'financeManager'], 'pos.sale'), processRetailReturn);
+router.post('/retail-exchanges', protect, allowRoleOrPermission(['cashier', 'owner', 'financeManager'], 'pos.sale'), processRetailExchange);
 router.get('/store-credit/:code', protect, allowRoleOrPermission(['cashier', 'owner', 'financeManager'], 'pos.sale'), getStoreCredit);
 
 // ─── Session (shift) routes ───────────────────────────────────────────────────

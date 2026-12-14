@@ -2,6 +2,8 @@ import mongoose from 'mongoose';
 import LoyaltyConfig from '../models/LoyaltyConfig.js';
 import LoyaltyTransaction from '../models/LoyaltyTransaction.js';
 import Customer from '../models/Customer.js';
+import { getBusinessDate } from '../utils/businessDate.js';
+import { localBusinessDateRange, resolveOutletClock } from '../utils/timezone.js';
 import {
   getOrCreateConfig,
   issueCard,
@@ -9,11 +11,13 @@ import {
   runExpirySweep,
 } from '../services/loyalty.service.js';
 
-// ─── Date-range helpers ─────────────────────────────────────────────────────
-// `to` must be the END of its day, otherwise a `to=2026-06-15` (parsed as
-// midnight) would exclude everything that happened during that day.
-const startOfDay = (d) => { const x = new Date(d); x.setHours(0, 0, 0, 0); return x; };
-const endOfDay = (d) => { const x = new Date(d); x.setHours(23, 59, 59, 999); return x; };
+const loyaltyDateRange = async (req) => {
+  const clock = await resolveOutletClock(req.query.outlet);
+  const today = getBusinessDate(new Date(), clock.timezone, clock.businessDayStart, clock.businessDayEnd);
+  const from = req.query.from || today;
+  const to = req.query.to || today;
+  return { clock, from, to, range: localBusinessDateRange(from, to, clock) };
+};
 
 // ─── Config ───────────────────────────────────────────────────────────────────
 
@@ -125,16 +129,8 @@ export const listTransactions = async (req, res) => {
     filter.outlet = req.query.outlet;
   }
   if (req.query.type) filter.type = req.query.type;
-  // Default to today when no range is supplied (matches the frontend's default
-  // "Today" filter); end the upper bound at end-of-day so today's rows count.
-  if (req.query.from || req.query.to) {
-    filter.createdAt = {};
-    if (req.query.from) filter.createdAt.$gte = startOfDay(req.query.from);
-    if (req.query.to) filter.createdAt.$lte = endOfDay(req.query.to);
-  } else {
-    const now = new Date();
-    filter.createdAt = { $gte: startOfDay(now), $lte: endOfDay(now) };
-  }
+  const { range } = await loyaltyDateRange(req);
+  filter.createdAt = range;
 
   const [data, total] = await Promise.all([
     LoyaltyTransaction.find(filter)
@@ -202,21 +198,28 @@ export const getDashboard = async (_req, res) => {
 };
 
 export const getReports = async (req, res) => {
-  // Default to today (matches the frontend's default "Today" filter). `to` ends
-  // at end-of-day so the current day's transactions are included.
-  const from = req.query.from ? startOfDay(req.query.from) : startOfDay(new Date());
-  const to = req.query.to ? endOfDay(req.query.to) : endOfDay(new Date());
-
-  const match = { createdAt: { $gte: from, $lte: to } };
+  const { clock, from, to, range } = await loyaltyDateRange(req);
+  const match = { createdAt: range };
   if (req.query.outlet && mongoose.isValidObjectId(req.query.outlet)) {
     match.outlet = new mongoose.Types.ObjectId(req.query.outlet);
   }
+
+  const [startHour, startMinute] = String(clock.businessDayStart || '00:00').split(':').map(Number);
+  const [endHour, endMinute] = String(clock.businessDayEnd || clock.businessDayStart || '00:00').split(':').map(Number);
+  const startMinutes = startHour * 60 + startMinute;
+  const endMinutes = endHour * 60 + endMinute;
+  const dayShiftMinutes = startMinutes > endMinutes || (startMinutes === endMinutes && startMinutes > 0)
+    ? startMinutes
+    : 0;
+  const businessDayExpression = dayShiftMinutes
+    ? { $dateSubtract: { startDate: '$createdAt', unit: 'minute', amount: dayShiftMinutes } }
+    : '$createdAt';
 
   const agg = await LoyaltyTransaction.aggregate([
     { $match: match },
     {
       $group: {
-        _id: { type: '$type', day: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt' } } },
+        _id: { type: '$type', day: { $dateToString: { format: '%Y-%m-%d', date: businessDayExpression, timezone: clock.timezone } } },
         points: { $sum: '$points' },
         value: { $sum: '$valueAtTxn' },
         count: { $sum: 1 },

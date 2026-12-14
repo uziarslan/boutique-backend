@@ -161,7 +161,6 @@ import praRoutes from './src/routes/pra.routes.js';
 import auditRoutes from './src/routes/audit.routes.js';
 import tableRoutes from './src/routes/table.routes.js';
 import assetRoutes from './src/routes/asset.routes.js';
-import kdsRoutes from './src/routes/kds.routes.js';
 import riderRoutes from './src/routes/rider.routes.js';
 import riderTrackingRoutes from './src/routes/riderTracking.routes.js';
 import { publicRouter as qrPublicRoutes, cashierRouter as qrCashierRoutes } from './src/routes/qrOrder.routes.js';
@@ -238,7 +237,6 @@ app.use('/api/loyalty',         loyaltyRoutes); // membershipRewards gated insid
 app.use('/api/tax',             taxConfigRoutes);
 app.use('/api/pra',             praRoutes);
 app.use('/api/audit-logs',      auditRoutes);
-app.use('/api/kds',             requireFeature('kds'),        kdsRoutes);
 app.use('/api/rider', riderRoutes);
 app.use('/api/rider-tracking', riderTrackingRoutes);
 app.use('/api/tables',          tableRoutes);   // qrOrdering gated inside the router

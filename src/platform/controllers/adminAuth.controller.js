@@ -1,4 +1,5 @@
 import jwt from 'jsonwebtoken';
+import { getRefreshTokenLifetimeSeconds } from '../../config/authTokens.js';
 import { PlatformAdminModel } from '../models/PlatformAdmin.js';
 import logger from '../../utils/logger.js';
 
@@ -8,7 +9,7 @@ const cookieOptions = () => ({
   httpOnly: true,
   sameSite: 'strict',
   secure: process.env.NODE_ENV === 'production',
-  maxAge: 7 * 24 * 60 * 60 * 1000,
+  maxAge: getRefreshTokenLifetimeSeconds() * 1000,
 });
 
 const sendAdminTokens = async (admin, statusCode, res) => {

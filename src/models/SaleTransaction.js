@@ -46,6 +46,7 @@ const saleItemSchema = new mongoose.Schema(
     externalItemId: { type: String, trim: true, default: '' },
     skuSnapshot: { type: String, trim: true, default: '' },
     barcodeSnapshot: { type: String, trim: true, default: '' },
+    retailLocationId: { type: String, trim: true, default: '' },
     optionsSnapshot: { type: [{ name: String, value: String }], default: [] },
     unitCostSnapshot: { type: Number, min: 0, default: 0 },
     unitCostStatusSnapshot: { type: String, enum: ['complete', 'review'], default: 'review' },
@@ -134,6 +135,17 @@ const saleItemSchema = new mongoose.Schema(
   },
   { _id: false }
 );
+
+const retailDeliveryPaymentSchema = new mongoose.Schema({
+  paymentId: { type: String, required: true, trim: true, maxlength: 120 },
+  amount: { type: Number, required: true, min: 0.01 },
+  method: { type: String, enum: ['cash', 'online-transfer', 'cod'], required: true },
+  reference: { type: String, trim: true, maxlength: 120, default: '' },
+  receivedAt: { type: Date, default: Date.now },
+  receivedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+  session: { type: mongoose.Schema.Types.ObjectId, ref: 'SaleSession' },
+  journalEntryId: { type: mongoose.Schema.Types.ObjectId, ref: 'JournalEntry' },
+}, { timestamps: true });
 
 // ─── SaleTransaction schema ───────────────────────────────────────────────────
 
@@ -332,8 +344,23 @@ const saleTransactionSchema = new mongoose.Schema(
     shopifyFinancialStatus: { type: String, trim: true, default: '' },
     storeCreditCode: { type: String, trim: true, uppercase: true, default: '' },
     storeCreditRedeemed: { type: Number, min: 0, default: 0 },
+    // Boutique delivery deposits and COD receipts. These stay separate from
+    // completed-sale tender totals so each cashier shift gets its own receipt.
+    deliveryPayments: { type: [retailDeliveryPaymentSchema], default: [] },
+    deliveryPaymentRevision: { type: Number, default: 0 },
+    codAmount: { type: Number, min: 0, default: 0 },
+    deliveryCodSettlements: [{
+      amount: { type: Number, min: 0.01 },
+      reference: { type: String, trim: true, maxlength: 120, default: '' },
+      receivedAt: { type: Date, default: Date.now },
+      receivedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+      session: { type: mongoose.Schema.Types.ObjectId, ref: 'SaleSession' },
+      journalEntryId: { type: mongoose.Schema.Types.ObjectId, ref: 'JournalEntry' },
+    }],
+    deliveryAddressText: { type: String, trim: true, maxlength: 500, default: '' },
     retailReturnUpdatedAt: { type: Date, default: null },
     retailReturnStatus: { type: String, enum: ['none', 'partial', 'fully-returned'], default: 'none' },
+    retailExchange: { type: mongoose.Schema.Types.ObjectId, ref: 'RetailExchange', default: null },
     costOfGoodsSold: { type: Number, min: 0, default: 0 },
     costingStatus: { type: String, enum: ['complete', 'review'], default: 'complete' },
     // Populated only when source === 'qr-self-order'.
@@ -551,7 +578,7 @@ const saleTransactionSchema = new mongoose.Schema(
     // ── Order type & customer ──────────────────────────────────────────────────
     orderType: {
       type: String,
-      enum: ['dine-in', 'takeaway', 'delivery', 'foodpanda'],
+      enum: ['dine-in', 'takeaway', 'delivery', 'foodpanda', 'retail'],
       default: 'dine-in',
     },
     customer: {

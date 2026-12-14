@@ -2,7 +2,7 @@ import mongoose from 'mongoose';
 import { defineModel } from '../db/defineModel.js';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
-import { ACCESS_TOKEN_EXPIRES_IN } from '../config/authTokens.js';
+import { ACCESS_TOKEN_EXPIRES_IN, getRefreshTokenLifetimeSeconds } from '../config/authTokens.js';
 
 const userSchema = new mongoose.Schema(
   {
@@ -140,7 +140,7 @@ userSchema.methods.generateRefreshToken = function () {
   return jwt.sign(
     { id: this._id },
     process.env.JWT_REFRESH_SECRET,
-    { expiresIn: process.env.JWT_REFRESH_EXPIRES_IN }
+    { expiresIn: getRefreshTokenLifetimeSeconds() }
   );
 };
 

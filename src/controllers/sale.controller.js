@@ -1,4 +1,5 @@
 import mongoose from 'mongoose';
+import crypto from 'crypto';
 import { assertKitchenCancellationVersion, kitchenCancellationWriteFilter } from '../utils/kdsItemCancellation.js';
 import SaleTransaction from '../models/SaleTransaction.js';
 import KdsOrder from '../models/KdsOrder.js';
@@ -17,6 +18,10 @@ import AuditLog from '../models/AuditLog.js';
 import StaffAllowance from '../models/StaffAllowance.js';
 import Employee from '../models/Employee.js';
 import SalaryAdvance from '../models/SalaryAdvance.js';
+import RetailVariant from '../models/RetailVariant.js';
+import RetailInventoryMovement from '../models/RetailInventoryMovement.js';
+import StoreCredit from '../models/StoreCredit.js';
+import StoreCreditMovement from '../models/StoreCreditMovement.js';
 import ChartOfAccounts from '../models/ChartOfAccounts.js';
 import { postSale, postAllowanceSale, postChargeToSalary, reverseJournalEntry } from '../accounting/journalEngine.js';
 import { convertQty } from '../utils/unitConversion.js';
@@ -3159,18 +3164,8 @@ export const voidTransaction = async (req, res) => {
     }
   }
 
-  // Cashiers may only cancel their OWN orders. Other staff reach this action
-  // only when an owner explicitly grants the dedicated Cancel Orders permission,
-  // so that grant authorizes them to correct any order visible in their workflow.
-  const isCashier = req.user.role === 'cashier';
-  if (!req.kdsCancellation && isCashier && transaction.cashier?.toString() !== req.user.id?.toString()) {
-    return res.status(403).json({ success: false, message: 'You can only cancel your own orders.' });
-  }
-
-  // A cashier may correct a mistaken order only while that order's BUSINESS
-  // day is still active. Order History can query older dates, but browsing an
-  // old day must never reopen its stock/accounting period for cashier edits.
-  // Explicitly-authorized non-cashier staff retain historical correction authority.
+  // The dedicated permission grants authority to cancel any eligible order,
+  // including orders created by another cashier or from a prior business day.
   const outletClock = transaction.outlet
     ? await Outlet.findById(transaction.outlet)
       .select('timezone businessDayStart businessDayEnd pra')
@@ -3185,21 +3180,6 @@ export const voidTransaction = async (req, res) => {
   const timezone = outletClock.timezone || DEFAULT_TZ;
   const businessDayStart = outletClock.businessDayStart || '00:00';
   const businessDayEnd = outletClock.businessDayEnd || businessDayStart;
-  if (isCashier) {
-    const currentBusinessDate = getBusinessDate(new Date(), timezone, businessDayStart, businessDayEnd);
-    const transactionBusinessDate = transaction.businessDate || getBusinessDate(
-      transaction.createdAt,
-      timezone,
-      businessDayStart,
-      businessDayEnd,
-    );
-    if (transactionBusinessDate !== currentBusinessDate) {
-      return res.status(409).json({
-        success: false,
-        message: `Cashiers cannot cancel orders from a past business day (${transactionBusinessDate}). Ask an owner or finance manager.`,
-      });
-    }
-  }
 
   const before = { status: transaction.status };
   // Validate payroll recovery before touching inventory or accounting. A
@@ -3208,6 +3188,34 @@ export const voidTransaction = async (req, res) => {
 
   // ── Reverse inventory depletion ───────────────────────────────────────────
   await _reverseInventory(transaction);
+
+  // Restore any customer credit consumed by the sale. The compensating entry
+  // keeps the credit ledger auditable and the idempotency key prevents a
+  // repeated cancellation request from restoring it twice.
+  const redeemedCredits = await StoreCreditMovement.find({
+    saleTransaction: transaction._id,
+    type: 'redeem',
+  });
+  for (const redemption of redeemedCredits) {
+    const idempotencyKey = `void:${transaction._id}:store-credit:${redemption._id}`;
+    const alreadyRestored = await StoreCreditMovement.exists({ idempotencyKey });
+    if (alreadyRestored) continue;
+    const credit = await StoreCredit.findById(redemption.storeCredit);
+    if (!credit) continue;
+    credit.balance = Math.round((Number(credit.balance || 0) + Number(redemption.amount || 0) + Number.EPSILON) * 100) / 100;
+    const expired = credit.expiresAt && new Date(credit.expiresAt) <= new Date();
+    credit.status = expired ? 'expired' : 'active';
+    await credit.save();
+    await StoreCreditMovement.create({
+      storeCredit: credit._id,
+      type: 'adjustment',
+      amount: Number(redemption.amount || 0),
+      saleTransaction: transaction._id,
+      idempotencyKey,
+      note: `Restored after cancellation of ${transaction.transactionNumber}`,
+      createdBy: req.user.id,
+    });
+  }
 
   // ── Reverse journal entry ─────────────────────────────────────────────────
   if (transaction.journalEntryId) {
@@ -4348,6 +4356,57 @@ export const getTransactionsBySession = async (req, res) => {
  */
 const _reverseInventory = async (transaction) => {
   if (!transaction.items?.length) return;
+
+  // Boutique POS stock is variant and location based, and Shopify consumes
+  // these positive movements through the same queue as sale deductions.
+  const retailLines = new Map();
+  for (const item of transaction.items) {
+    if (!item.retailVariant || !item.retailLocationId) continue;
+    const key = `${item.retailVariant}:${item.retailLocationId}`;
+    const current = retailLines.get(key) || { variantId: item.retailVariant, locationId: item.retailLocationId, qty: 0, unitCost: 0 };
+    current.qty += Number(item.qty || 0);
+    current.unitCost = Number(item.unitCostSnapshot || current.unitCost || 0);
+    retailLines.set(key, current);
+  }
+  for (const line of retailLines.values()) {
+    if (line.qty <= 0) continue;
+    const variant = await RetailVariant.findById(line.variantId);
+    if (!variant || !variant.tracked) continue;
+    const stockIndex = variant.inventoryByLocation.findIndex((stock) => (
+      String(stock.outlet || '') === String(transaction.outlet || '')
+      && String(stock.shopifyLocationId || '') === String(line.locationId || '')
+    ));
+    if (stockIndex < 0) {
+      logger.warn(`[VOID] Could not restore retail stock for ${transaction.transactionNumber}; location ${line.locationId} is missing on variant ${line.variantId}.`);
+      continue;
+    }
+    const stock = variant.inventoryByLocation[stockIndex];
+    const currentAvailable = Number(stock.available || 0);
+    const currentOnHand = Number(stock.onHand ?? currentAvailable);
+    stock.available = currentAvailable + line.qty;
+    stock.onHand = currentOnHand + line.qty;
+    stock.updatedAt = new Date();
+    await variant.save();
+    const idempotencyKey = crypto.createHash('sha256')
+      .update(`void:${transaction._id}:${line.variantId}:${line.locationId}`)
+      .digest('hex');
+    if (!(await RetailInventoryMovement.exists({ idempotencyKey }))) {
+      await RetailInventoryMovement.create({
+        variant: line.variantId,
+        outlet: transaction.outlet,
+        shopifyLocationId: line.locationId,
+        quantityDelta: line.qty,
+        unitCost: line.unitCost,
+        type: 'adjustment',
+        referenceType: 'sale-void',
+        referenceId: String(transaction._id),
+        idempotencyKey,
+        syncStatus: variant.shopifyVariantId ? 'pending' : 'not-required',
+        createdBy: transaction.cashier || null,
+        occurredAt: new Date(),
+      });
+    }
+  }
 
   const menuItemIds = transaction.items.flatMap((item) => [
     item.menuItem,

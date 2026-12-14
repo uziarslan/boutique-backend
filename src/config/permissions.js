@@ -40,6 +40,8 @@ export const PERMISSIONS = [
     { key: 'allowances.manage', owner: true, financeManager: true, purchaseManager: false, receivingStaff: false },
 
     // Operations
+    { key: 'customers.view', owner: true, financeManager: false, purchaseManager: false, receivingStaff: false, cashier: false, rider: false },
+    { key: 'customers.edit', owner: true, financeManager: false, purchaseManager: false, receivingStaff: false, cashier: false, rider: false },
     { key: 'menu.manage', owner: true, financeManager: false, purchaseManager: false, receivingStaff: false },
     { key: 'inventory.view', owner: true, financeManager: false, purchaseManager: true, receivingStaff: true },
     { key: 'inventory.manage', owner: true, financeManager: false, purchaseManager: true, receivingStaff: true },

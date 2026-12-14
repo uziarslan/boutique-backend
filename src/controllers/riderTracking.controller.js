@@ -6,7 +6,6 @@ import RiderDevice from '../models/RiderDevice.js';
 import RiderEvent from '../models/RiderEvent.js';
 import RiderLocationPoint from '../models/RiderLocationPoint.js';
 import RiderShift from '../models/RiderShift.js';
-import RiderDeliveryReview from '../models/RiderDeliveryReview.js';
 import SaleTransaction from '../models/SaleTransaction.js';
 import User from '../models/User.js';
 import {
@@ -24,10 +23,6 @@ import {
   groupAssignmentsByOrder,
   routeDistanceMeters,
 } from '../services/riderOrderRoute.service.js';
-import {
-  buildRiderPerformance,
-  deliveryTimingFromAssignment,
-} from '../services/riderPerformance.service.js';
 import {
   riderBusinessDateForOutlet,
   riderOrdersFilter,
@@ -53,6 +48,7 @@ import {
   connectedRunPublic,
   startAssignmentRun,
 } from '../services/riderDeliveryRun.service.js';
+import { localBusinessDateRange, resolveOutletClock } from '../utils/timezone.js';
 import logger from '../utils/logger.js';
 
 const ACTIVE_DELIVERY_STATUSES = ['assigned', 'accepted', 'picked_up', 'delivered', 'delivery_failed'];
@@ -752,8 +748,16 @@ export const getRiderTrackingHistory = async (req, res) => {
   const outletId = await resolveOutletId(req, req.query.outletId || req.query.outlet);
   if (!outletId) return res.status(422).json({ success: false, message: 'A permitted outlet is required.' });
   const limit = Math.min(200, Math.max(1, Number(req.query.limit) || 50));
-  const from = req.query.from ? new Date(req.query.from) : new Date(Date.now() - 7 * 86_400_000);
-  const to = req.query.to ? new Date(req.query.to) : new Date();
+  const dateOnlyRange = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.from || ''))
+    || /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.to || ''));
+  let from = req.query.from ? new Date(req.query.from) : new Date(Date.now() - 7 * 86_400_000);
+  let to = req.query.to ? new Date(req.query.to) : new Date();
+  if (dateOnlyRange) {
+    const clock = await resolveOutletClock(outletId);
+    const businessRange = localBusinessDateRange(req.query.from, req.query.to, clock);
+    from = businessRange.$gte || new Date(Date.now() - 7 * 86_400_000);
+    to = businessRange.$lte || new Date();
+  }
   if (!Number.isFinite(from.getTime()) || !Number.isFinite(to.getTime()) || from > to) {
     return res.status(422).json({ success: false, message: 'A valid history date range is required.' });
   }
@@ -791,188 +795,6 @@ export const getRiderTrackingHistory = async (req, res) => {
     : [];
   const orders = groupAssignmentsByOrder(assignments.map(assignmentPublic), routeStats);
   return res.json({ success: true, data: { orders, from, to } });
-};
-
-const reviewPublic = (review) => {
-  if (!review) return null;
-  return {
-    _id: String(review._id),
-    behaviorRating: review.behaviorRating ?? null,
-    riderChargeAmount: review.riderChargeAmount ?? null,
-    notes: review.notes || '',
-    enteredBy: review.enteredBy?._id ? String(review.enteredBy._id) : String(review.enteredBy || ''),
-    enteredByName: review.enteredBy?.name || review.enteredByName || '',
-    createdAt: review.createdAt || null,
-    updatedAt: review.updatedAt || null,
-  };
-};
-
-const performanceDateRange = (req) => {
-  const from = req.query.from ? new Date(req.query.from) : new Date(Date.now() - 7 * 86_400_000);
-  const to = req.query.to ? new Date(req.query.to) : new Date();
-  if (!Number.isFinite(from.getTime()) || !Number.isFinite(to.getTime()) || from > to) return null;
-  return { from, to };
-};
-
-// Operational rider report only. No accounting document or journal is created.
-export const getRiderPerformance = async (req, res) => {
-  const outletId = await resolveOutletId(req, req.query.outletId || req.query.outlet);
-  if (!outletId) return res.status(422).json({ success: false, message: 'A permitted outlet is required.' });
-  const range = performanceDateRange(req);
-  if (!range) return res.status(422).json({ success: false, message: 'A valid performance date range is required.' });
-  const outlet = await Outlet.findById(outletId).select('name code riderTracking.performanceEnabled').lean();
-  if (!outlet) return res.status(404).json({ success: false, message: 'Outlet not found.' });
-  const enabled = outlet.riderTracking?.performanceEnabled === true;
-  if (!enabled) {
-    return res.json({
-      success: true,
-      data: { enabled: false, outlet: { _id: outlet._id, name: outlet.name, code: outlet.code }, from: range.from, to: range.to, orders: [], rankings: [], winner: null },
-    });
-  }
-
-  const assignments = await DeliveryAssignment.find({
-    outlet: outletId,
-    status: 'returned_to_restaurant',
-    completedAt: { $gte: range.from, $lte: range.to },
-  })
-    .select('saleTransaction outlet rider orderNumber assignedAt completedAt statusHistory')
-    .populate('rider', 'name email')
-    .populate({ path: 'saleTransaction', select: 'transactionNumber customer', populate: { path: 'customer', select: 'name phone' } })
-    .sort({ completedAt: -1 })
-    .limit(1000)
-    .lean();
-  const saleIds = assignments.map((assignment) => assignment.saleTransaction?._id || assignment.saleTransaction);
-  const reviews = saleIds.length
-    ? await RiderDeliveryReview.find({ saleTransaction: { $in: saleIds } })
-        .populate('enteredBy', 'name email')
-        .lean()
-    : [];
-  const reviewsBySale = new Map(reviews.map((review) => [String(review.saleTransaction), review]));
-  const orders = assignments.map((assignment) => {
-    const timing = deliveryTimingFromAssignment(assignment);
-    const sale = assignment.saleTransaction && typeof assignment.saleTransaction === 'object'
-      ? assignment.saleTransaction
-      : null;
-    const review = reviewsBySale.get(String(sale?._id || assignment.saleTransaction));
-    return {
-      _id: String(sale?._id || assignment.saleTransaction),
-      assignmentId: String(assignment._id),
-      orderNumber: sale?.transactionNumber || assignment.orderNumber,
-      customerName: sale?.customer?.name || '',
-      rider: assignment.rider,
-      assignedAt: assignment.assignedAt,
-      pickedUpAt: timing.pickedUpAt,
-      customerDeliveredAt: timing.customerDeliveredAt,
-      returnedAt: timing.returnedAt,
-      deliveryDurationSeconds: timing.deliveryDurationSeconds,
-      review: reviewPublic(review),
-    };
-  });
-  const rankings = buildRiderPerformance(orders);
-  const durationRows = orders.filter((order) => order.deliveryDurationSeconds != null);
-  const reviewedRows = orders.filter((order) => order.review);
-  const summary = {
-    deliveredCount: orders.length,
-    reviewedCount: reviewedRows.length,
-    totalRiderChargeAmount: Math.round(reviewedRows.reduce((sum, order) => sum + Number(order.review?.riderChargeAmount || 0), 0) * 100) / 100,
-    averageDeliverySeconds: durationRows.length
-      ? Math.round(durationRows.reduce((sum, order) => sum + order.deliveryDurationSeconds, 0) / durationRows.length)
-      : null,
-  };
-  return res.json({
-    success: true,
-    data: {
-      enabled: true,
-      outlet: { _id: outlet._id, name: outlet.name, code: outlet.code },
-      from: range.from,
-      to: range.to,
-      formula: {
-        deliveries: 30,
-        deliveryTime: 30,
-        riderCharge: 20,
-        behavior: 20,
-        note: 'Higher delivery count and behavior are better; lower delivery time and total rider charge are better. Missing optional values are excluded and weights are rebalanced.',
-      },
-      summary,
-      orders,
-      rankings,
-      winner: rankings.find((row) => row.eligible) || null,
-    },
-  });
-};
-
-export const upsertRiderDeliveryReview = async (req, res) => {
-  if (!mongoose.isValidObjectId(req.params.orderId)) {
-    return res.status(400).json({ success: false, message: 'Invalid delivery order.' });
-  }
-  const order = await SaleTransaction.findById(req.params.orderId).select('outlet orderType transactionNumber').lean();
-  if (!order || order.orderType !== 'delivery') return res.status(404).json({ success: false, message: 'Delivery order not found.' });
-  const outletId = await resolveOutletId(req, order.outlet);
-  if (!outletId) return res.status(403).json({ success: false, message: 'This delivery order belongs to another outlet.' });
-  const outlet = await Outlet.findById(outletId).select('riderTracking.performanceEnabled').lean();
-  if (outlet?.riderTracking?.performanceEnabled !== true) {
-    return res.status(403).json({ success: false, code: 'RIDER_PERFORMANCE_DISABLED', message: 'Rider performance reporting is not enabled for this outlet.' });
-  }
-  const assignment = await DeliveryAssignment.findOne({
-    saleTransaction: order._id,
-    outlet: outletId,
-    status: 'returned_to_restaurant',
-  }).populate('rider', 'name email').sort({ completedAt: -1 });
-  if (!assignment) {
-    return res.status(409).json({ success: false, message: 'The rider must return to the restaurant, or the cashier must confirm the return, before rating or rider charges can be recorded.' });
-  }
-
-  const hasRating = Object.prototype.hasOwnProperty.call(req.body || {}, 'behaviorRating');
-  const hasCharge = Object.prototype.hasOwnProperty.call(req.body || {}, 'riderChargeAmount');
-  const hasNotes = Object.prototype.hasOwnProperty.call(req.body || {}, 'notes');
-  if (!hasRating && !hasCharge && !hasNotes) {
-    return res.status(422).json({ success: false, message: 'Provide a behavior rating, rider charge, or note.' });
-  }
-  const behaviorRating = req.body.behaviorRating === '' || req.body.behaviorRating == null
-    ? null
-    : Number(req.body.behaviorRating);
-  const riderChargeAmount = req.body.riderChargeAmount === '' || req.body.riderChargeAmount == null
-    ? null
-    : Number(req.body.riderChargeAmount);
-  if (behaviorRating != null && (!Number.isInteger(behaviorRating) || behaviorRating < 1 || behaviorRating > 5)) {
-    return res.status(422).json({ success: false, message: 'Behavior rating must be a whole number from 1 to 5.' });
-  }
-  if (riderChargeAmount != null && (!Number.isFinite(riderChargeAmount) || riderChargeAmount < 0 || riderChargeAmount > 10_000_000)) {
-    return res.status(422).json({ success: false, message: 'Enter a valid non-negative rider charge.' });
-  }
-  const notes = String(req.body.notes || '').trim().slice(0, 500);
-  const timing = deliveryTimingFromAssignment(assignment);
-  const riderId = assignment.rider?._id || assignment.rider;
-  const values = {
-    saleTransaction: order._id,
-    assignment: assignment._id,
-    outlet: outletId,
-    riderType: 'user',
-    rider: riderId,
-    riderName: assignment.rider?.name || 'Rider',
-    orderNumber: order.transactionNumber || assignment.orderNumber,
-    behaviorRating,
-    riderChargeAmount,
-    notes,
-    pickedUpAt: timing.pickedUpAt,
-    customerDeliveredAt: timing.customerDeliveredAt,
-    returnedAt: timing.returnedAt || assignment.completedAt,
-    deliveryDurationSeconds: timing.deliveryDurationSeconds,
-    enteredBy: req.user.id,
-    enteredByName: req.user.name || req.user.email || '',
-  };
-  const review = await RiderDeliveryReview.findOneAndUpdate(
-    { saleTransaction: order._id },
-    { $set: values },
-    { upsert: true, returnDocument: 'after', runValidators: true },
-  ).populate('enteredBy', 'name email');
-  emitRiderEvent({
-    tenantSlug: req.tenantSlug,
-    outletId,
-    event: 'rider-performance:updated',
-    payload: { orderId: String(order._id), assignmentId: String(assignment._id), riderId: String(riderId), review: reviewPublic(review) },
-  });
-  return res.json({ success: true, data: reviewPublic(review) });
 };
 
 // Cashier/management return verification. This is intentionally auditable and
@@ -1222,9 +1044,6 @@ export const updateRiderTrackingConfig = async (req, res) => {
       if (!Number.isFinite(value) || value < min || value > max) return res.status(422).json({ success: false, message: `${key} must be between ${min} and ${max}.` });
       outlet.set(`riderTracking.${key}`, value);
     }
-  }
-  if (req.body?.performanceEnabled !== undefined) {
-    outlet.set('riderTracking.performanceEnabled', req.body.performanceEnabled === true);
   }
   await outlet.save();
   emitRiderEvent({ tenantSlug: req.tenantSlug, outletId, event: 'rider-tracking:config', payload: { outletId: String(outletId), riderTracking: outlet.riderTracking } });

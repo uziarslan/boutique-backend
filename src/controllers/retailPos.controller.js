@@ -8,9 +8,12 @@ import Outlet from '../models/Outlet.js';
 import { getTenantConnection } from '../db/tenantContext.js';
 import { getBusinessDate } from '../utils/businessDate.js';
 import generateTransactionNumber from '../utils/transactionNumber.js';
-import { postSale } from '../accounting/journalEngine.js';
+import { postSale, postRetailDeliveryPayment, postRetailDeliveryStoreCredit, postCourierCodSettlement } from '../accounting/journalEngine.js';
 import { enforceManualDiscountLimit } from '../utils/posDiscountLimit.js';
 import { refreshClosedSessionTotals } from './sale.controller.js';
+import Customer from '../models/Customer.js';
+import StoreCredit from '../models/StoreCredit.js';
+import StoreCreditMovement from '../models/StoreCreditMovement.js';
 
 const fail = (message, statusCode = 400, code) => Object.assign(new Error(message), { statusCode, code });
 const round2 = (value) => Math.round((Number(value) + Number.EPSILON) * 100) / 100;
@@ -22,19 +25,38 @@ const saleResult = (transaction) => ({
   clientTransactionId: transaction.clientTransactionId,
   status: transaction.status,
   totalAmount: transaction.totalAmount,
+  subtotal: transaction.subtotal,
+  taxAmount: transaction.taxAmount,
+  serviceChargeAmount: transaction.serviceChargeAmount,
+  discountAmount: transaction.discountAmount,
+  discountMode: transaction.discountMode,
+  discountPercent: transaction.discountPercent,
   createdAt: transaction.createdAt,
   offlineSync: transaction.offlineSync,
+  orderType: transaction.orderType,
+  customer: transaction.customer,
+  items: transaction.items,
+  createdAt: transaction.createdAt,
+  deliveryAddressText: transaction.deliveryAddressText,
+  storeCreditRedeemed: Number(transaction.storeCreditRedeemed || 0),
+  storeCreditCode: transaction.storeCreditCode || '',
+  deliveryPayments: transaction.deliveryPayments || [],
+  amountPaid: round2(Number(transaction.storeCreditRedeemed || 0) + (transaction.deliveryPayments || []).reduce((sum, payment) => sum + Number(payment.amount || 0), 0)),
+  balanceDue: round2(Math.max(0, Number(transaction.totalAmount || 0) - Number(transaction.storeCreditRedeemed || 0) - (transaction.deliveryPayments || []).reduce((sum, payment) => sum + Number(payment.amount || 0), 0))),
+  codOutstanding: round2(Math.max(0, Number(transaction.codAmount || 0) - (transaction.deliveryCodSettlements || []).reduce((sum, row) => sum + Number(row.amount || 0), 0))),
 });
 
 const normalizeTender = (payload, total) => {
   const paymentMethod = String(payload.paymentMethod || 'cash');
-  if (!['cash', 'card', 'online-transfer', 'split'].includes(paymentMethod)) throw fail('Choose cash, card, online transfer, or split payment.');
+  if (!['cash', 'card', 'online-transfer', 'split', 'store-credit'].includes(paymentMethod)) throw fail('Choose cash, card, online transfer, split payment, or store credit.');
   let cashAmount = 0;
   let cardAmount = 0;
   let onlineTransferAmount = 0;
   let cashTendered = 0;
   let changeGiven = 0;
-  if (paymentMethod === 'cash') {
+  if (paymentMethod === 'store-credit') {
+    if (total !== 0) throw fail('A payment method is required for the remaining amount due.', 422);
+  } else if (paymentMethod === 'cash') {
     cashAmount = total;
     cashTendered = Number(payload.cashTendered ?? total);
     if (!Number.isFinite(cashTendered) || cashTendered < total) throw fail('Cash tendered is less than the sale total.', 422);
@@ -78,6 +100,9 @@ const processSale = async ({ payload, actor, offline = false }) => {
   if (!cashierSession) throw fail('The original cashier session was not found.', 404, 'SESSION_NOT_FOUND');
   if (!offline && cashierSession.status !== 'open') throw fail('Open a cashier session before recording a sale.', 409);
   const outlet = await Outlet.findById(cashierSession.outlet).lean();
+  const customerId = idText(payload.customerId);
+  if (customerId && !mongoose.isValidObjectId(customerId)) throw fail('Select a valid customer profile.', 422);
+  if (customerId && !await Customer.exists({ _id: customerId })) throw fail('The selected customer profile was not found.', 404);
   if (!outlet || outlet.isActive === false) throw fail('The cashier session outlet is not active.', 409);
   if (payload.outletCode && String(payload.outletCode) !== String(outlet.code)) throw fail('The offline sale outlet does not match its cashier session.', 409, 'OUTLET_MISMATCH');
 
@@ -142,7 +167,33 @@ const processSale = async ({ payload, actor, offline = false }) => {
   enforceManualDiscountLimit({ cashier: actor, subtotal, orderDiscount: discountAmount });
   const totalAmount = round2(subtotal - discountAmount);
   if (totalAmount <= 0) throw fail('The sale total must be greater than zero.', 422);
-  const tender = normalizeTender(payload, totalAmount);
+  const deliveryOrder = payload.deliveryOrder === true;
+  const deliveryAddressText = String(payload.deliveryAddress || '').trim().slice(0, 500);
+  if (deliveryOrder && !deliveryAddressText) throw fail('Enter a delivery address before saving this order.', 422);
+  const storeCreditCode = idText(payload.storeCreditCode).toUpperCase();
+  let storeCredit = null;
+  let storeCreditAmount = 0;
+  if (storeCreditCode) {
+    storeCredit = await StoreCredit.findOne({ code: storeCreditCode, status: 'active', balance: { $gt: 0 }, outlet: outlet._id }).lean();
+    if (!storeCredit || (storeCredit.expiresAt && storeCredit.expiresAt <= new Date())) throw fail('Active store credit was not found for this outlet.', 404, 'STORE_CREDIT_NOT_FOUND');
+    if (storeCredit.customer && String(storeCredit.customer) !== customerId) throw fail('This store credit belongs to a different customer profile.', 403, 'STORE_CREDIT_CUSTOMER_MISMATCH');
+    storeCreditAmount = round2(Math.min(totalAmount, Number(storeCredit.balance), Number(payload.storeCreditAmount ?? totalAmount)));
+    if (storeCreditAmount <= 0) throw fail('Enter a valid amount of store credit to use.', 422);
+  }
+  const externalDue = round2(totalAmount - storeCreditAmount);
+  let initialPayment = null;
+  let tender = null;
+  if (deliveryOrder) {
+    const amount = round2(payload.initialPayment?.amount || 0);
+    const method = String(payload.initialPayment?.method || 'cash');
+    if (!['cash', 'online-transfer', 'cod'].includes(method)) throw fail('Delivery payments must be cash, online transfer, or COD.', 422);
+    if (!Number.isFinite(amount) || amount < 0 || amount > externalDue + 0.009) throw fail(`Initial payment must not exceed the remaining balance of PKR ${externalDue.toLocaleString('en-PK')} after store credit.`, 422);
+    if (amount > 0) initialPayment = { paymentId: idText(payload.initialPayment?.paymentId) || crypto.randomUUID(), amount, method, reference: String(payload.initialPayment?.reference || '').trim().slice(0, 120), receivedAt: queuedAt };
+    tender = { paymentMethod: 'cash', cashAmount: 0, cardAmount: 0, onlineTransferAmount: 0, cashTendered: 0, changeGiven: 0 };
+  } else {
+    const tenderPayload = { ...payload, paymentMethod: externalDue === 0 ? 'store-credit' : payload.paymentMethod };
+    tender = normalizeTender(tenderPayload, externalDue);
+  }
   const allocatedDiscount = prepared.map((line) => round2(discountAmount * (line.unitPrice * line.quantity) / subtotal));
   if (allocatedDiscount.length) allocatedDiscount[allocatedDiscount.length - 1] = round2(discountAmount - allocatedDiscount.slice(0, -1).reduce((sum, value) => sum + value, 0));
 
@@ -155,6 +206,7 @@ const processSale = async ({ payload, actor, offline = false }) => {
     return {
       retailVariant: line.variant._id,
       externalItemId: line.variant.shopifyVariantId,
+      retailLocationId: line.location?.shopifyLocationId || '',
       skuSnapshot: line.variant.sku,
       barcodeSnapshot: line.variant.barcode,
       optionsSnapshot: line.variant.options,
@@ -198,15 +250,21 @@ const processSale = async ({ payload, actor, offline = false }) => {
         discountMode,
         discountPercent,
         totalAmount,
-        paymentMethod: tender.paymentMethod,
-        cashAmount: tender.cashAmount,
+        paymentMethod: deliveryOrder ? 'cash' : tender.paymentMethod,
+        cashAmount: deliveryOrder ? 0 : tender.cashAmount,
         cardAmount: tender.cardAmount,
         onlineTransferAmount: tender.onlineTransferAmount,
         cashTendered: tender.cashTendered,
         changeGiven: tender.changeGiven,
+        storeCreditCode: storeCreditCode || '',
+        storeCreditRedeemed: storeCreditAmount,
         cardLast4: cashLast4,
-        status: 'completed',
+        status: deliveryOrder ? 'held' : 'completed',
+        orderType: deliveryOrder ? 'delivery' : 'retail',
+        deliveryAddressText: deliveryOrder ? deliveryAddressText : '',
+        deliveryPayments: [],
         source: 'cashier',
+        customer: customerId || null,
         clientTransactionId,
         punchedAt: queuedAt,
         offlineSync: offline ? {
@@ -219,6 +277,45 @@ const processSale = async ({ payload, actor, offline = false }) => {
         notes: String(payload.notes || '').slice(0, 500),
       }], { session: mongoSession });
       transaction = created;
+
+      if (deliveryOrder) {
+        if (storeCreditAmount > 0) {
+          const updatedCredit = await StoreCredit.findOneAndUpdate(
+            { _id: storeCredit._id, status: 'active', balance: { $gte: storeCreditAmount } },
+            { $inc: { balance: -storeCreditAmount }, $set: { status: round2(Number(storeCredit.balance) - storeCreditAmount) <= 0 ? 'redeemed' : 'active' } },
+            { new: true, session: mongoSession },
+          );
+          if (!updatedCredit) throw fail('This store credit balance changed. Check it and retry.', 409, 'STORE_CREDIT_BALANCE_CHANGED');
+          await StoreCreditMovement.create([{
+            storeCredit: updatedCredit._id, type: 'redeem', amount: storeCreditAmount, saleTransaction: transaction._id,
+            idempotencyKey: `${clientTransactionId}:redeem`, note: `Applied to delivery order ${transactionNumber}`, createdBy: actor.id,
+          }], { session: mongoSession });
+          await postRetailDeliveryStoreCredit({ transaction, amount: storeCreditAmount, createdBy: actor.id, session: mongoSession });
+        }
+        if (initialPayment) {
+          const payment = { ...initialPayment, receivedBy: actor.id, session: cashierSession._id };
+          const entry = await postRetailDeliveryPayment({ transaction, payment, createdBy: actor.id, session: mongoSession });
+          payment.journalEntryId = entry?._id;
+          transaction.deliveryPayments.push(payment);
+        }
+        transaction.costOfGoodsSold = costOfGoodsSold;
+        transaction.costingStatus = prepared.some((line) => line.variant.unitCost == null || line.variant.unitCostStatus !== 'complete') ? 'review' : 'complete';
+        await transaction.save({ session: mongoSession });
+        return;
+      }
+
+      if (storeCreditAmount > 0) {
+        const updatedCredit = await StoreCredit.findOneAndUpdate(
+          { _id: storeCredit._id, status: 'active', balance: { $gte: storeCreditAmount } },
+          { $inc: { balance: -storeCreditAmount }, $set: { status: round2(Number(storeCredit.balance) - storeCreditAmount) <= 0 ? 'redeemed' : 'active' } },
+          { new: true, session: mongoSession },
+        );
+        if (!updatedCredit) throw fail('This store credit balance changed. Check it and retry.', 409, 'STORE_CREDIT_BALANCE_CHANGED');
+        await StoreCreditMovement.create([{
+          storeCredit: updatedCredit._id, type: 'redeem', amount: storeCreditAmount, saleTransaction: transaction._id,
+          idempotencyKey: `${clientTransactionId}:redeem`, note: `Redeemed on ${transactionNumber}`, createdBy: actor.id,
+        }], { session: mongoSession });
+      }
 
       for (const [index, line] of prepared.entries()) {
         if (!line.variant.tracked || !line.location) continue;
@@ -251,7 +348,7 @@ const processSale = async ({ payload, actor, offline = false }) => {
           occurredAt: queuedAt,
         }], { session: mongoSession });
       }
-      transaction.journalEntryId = (await postSale(transaction, [], { costOfGoodsSold, session: mongoSession }))?._id || null;
+      transaction.journalEntryId = (await postSale(transaction, [], { costOfGoodsSold, storeCreditAmount, session: mongoSession }))?._id || null;
       transaction.costOfGoodsSold = costOfGoodsSold;
       transaction.costingStatus = prepared.some((line) => line.variant.unitCost == null || line.variant.unitCostStatus !== 'complete') ? 'review' : 'complete';
       await transaction.save({ session: mongoSession });
@@ -271,6 +368,143 @@ const processSale = async ({ payload, actor, offline = false }) => {
 export const processRetailSale = async (req, res) => {
   const result = await processSale({ payload: req.body, actor: req.user });
   res.status(result.kind === 'skipped' ? 200 : 201).json({ success: true, data: { transaction: saleResult(result.transaction), duplicate: result.kind === 'skipped' } });
+};
+
+export const createRetailDeliveryOrder = async (req, res) => {
+  const payload = { ...req.body, deliveryOrder: true };
+  const result = await processSale({ payload, actor: req.user });
+  res.status(result.kind === 'skipped' ? 200 : 201).json({ success: true, data: { transaction: saleResult(result.transaction), duplicate: result.kind === 'skipped' } });
+};
+
+const activeCashierSessionForOrder = async (actor, transaction) => {
+  const session = await SaleSession.findOne({ cashier: actor.id, status: 'open' });
+  if (!session) throw fail('Open a cashier shift before recording this payment.', 409, 'SESSION_REQUIRED');
+  if (String(session.outlet) !== String(transaction.outlet)) throw fail('This delivery order belongs to another outlet.', 403, 'OUTLET_MISMATCH');
+  return session;
+};
+
+export const listRetailDeliveryOrders = async (req, res) => {
+  const session = await SaleSession.findOne({ cashier: req.user.id, status: 'open' }).select('outlet').lean();
+  if (!session) return res.status(409).json({ success: false, message: 'Open a cashier shift to view delivery orders.' });
+  const orders = await SaleTransaction.find({ outlet: session.outlet, orderType: 'delivery', $or: [{ status: 'held' }, { status: 'completed', codAmount: { $gt: 0 } }] })
+    .populate('customer', 'name phone email')
+    .populate({ path: 'items.retailVariant', select: 'product title sku options', populate: { path: 'product', select: 'title imageUrl' } })
+    .sort({ createdAt: -1 }).lean();
+  return res.json({ success: true, data: orders.map(saleResult).filter((order) => order.status === 'held' || order.codOutstanding > 0) });
+};
+
+export const addRetailDeliveryPayment = async (req, res) => {
+  const id = String(req.params.id || '');
+  if (!mongoose.isValidObjectId(id)) throw fail('Invalid delivery order.', 400);
+  const paymentId = idText(req.body.paymentId);
+  const amount = round2(req.body.amount);
+  const method = String(req.body.method || '');
+  if (!paymentId || paymentId.length > 120) throw fail('A payment reference is required.', 422);
+  if (!Number.isFinite(amount) || amount <= 0) throw fail('Enter a payment amount greater than zero.', 422);
+  if (!['cash', 'online-transfer', 'cod'].includes(method)) throw fail('Choose cash, online transfer, or COD.', 422);
+  const mongoSession = await getTenantConnection().startSession();
+  let order;
+  try {
+    await mongoSession.withTransaction(async () => {
+      order = await SaleTransaction.findOne({ _id: id, status: 'held', orderType: 'delivery' }).session(mongoSession);
+      if (!order) throw fail('Held delivery order not found.', 404);
+      const cashierSession = await activeCashierSessionForOrder(req.user, order);
+      if ((order.deliveryPayments || []).some((payment) => payment.paymentId === paymentId)) return;
+      const paid = round2(Number(order.storeCreditRedeemed || 0) + (order.deliveryPayments || []).reduce((sum, payment) => sum + Number(payment.amount || 0), 0));
+      const balance = round2(Number(order.totalAmount || 0) - paid);
+      if (amount > balance + 0.009) throw fail(`Payment exceeds the remaining balance of PKR ${balance.toLocaleString('en-PK')}.`, 422);
+      const payment = { paymentId, amount, method, reference: String(req.body.reference || '').trim().slice(0, 120), receivedAt: new Date(), receivedBy: req.user.id, session: cashierSession._id };
+      const entry = await postRetailDeliveryPayment({ transaction: order, payment, createdBy: req.user.id, session: mongoSession });
+      payment.journalEntryId = entry?._id;
+      order.deliveryPayments.push(payment);
+      order.deliveryPaymentRevision = Number(order.deliveryPaymentRevision || 0) + 1;
+      await order.save({ session: mongoSession });
+    });
+  } finally {
+    await mongoSession.endSession();
+  }
+  const fresh = await SaleTransaction.findById(id).populate('customer', 'name phone email').lean();
+  return res.json({ success: true, data: saleResult(fresh) });
+};
+
+export const completeRetailDeliveryOrder = async (req, res) => {
+  const id = String(req.params.id || '');
+  if (!mongoose.isValidObjectId(id)) throw fail('Invalid delivery order.', 400);
+  const mongoSession = await getTenantConnection().startSession();
+  let order;
+  try {
+    await mongoSession.withTransaction(async () => {
+      order = await SaleTransaction.findOne({ _id: id, status: 'held', orderType: 'delivery' }).session(mongoSession);
+      if (!order) throw fail('Held delivery order not found.', 404);
+      const completionSession = await activeCashierSessionForOrder(req.user, order);
+      const paymentAdvances = round2((order.deliveryPayments || []).reduce((sum, payment) => sum + Number(payment.amount || 0), 0));
+      const paid = round2(Number(order.storeCreditRedeemed || 0) + paymentAdvances);
+      if (paid + 0.009 < Number(order.totalAmount || 0)) throw fail(`Collect the remaining PKR ${round2(order.totalAmount - paid).toLocaleString('en-PK')} before marking this order as a sale.`, 409, 'BALANCE_DUE');
+      for (const item of order.items || []) {
+        if (!item.retailVariant || !item.retailLocationId) continue;
+        const variant = await RetailVariant.findById(item.retailVariant).session(mongoSession);
+        if (!variant || variant.deletedAt || !variant.isActive) throw fail(`${item.name} is no longer available in the catalog.`, 409, 'VARIANT_UNAVAILABLE');
+        const stockIndex = variant.inventoryByLocation.findIndex((stock) => String(stock.outlet || '') === String(order.outlet) && stock.shopifyLocationId === item.retailLocationId);
+        if (variant.tracked && stockIndex < 0) throw fail(`${item.name} has no stock record for this outlet.`, 409, 'LOCATION_CHANGED');
+        if (variant.tracked && Number(variant.inventoryByLocation[stockIndex].available || 0) < Number(item.qty || 0)) throw fail(`Not enough stock for ${item.name}.`, 409, 'INSUFFICIENT_STOCK');
+        if (!variant.tracked) continue;
+        const stock = variant.inventoryByLocation[stockIndex];
+        stock.available = Number(stock.available || 0) - Number(item.qty || 0);
+        stock.onHand = Number(stock.onHand ?? stock.available) - Number(item.qty || 0);
+        stock.updatedAt = new Date();
+        await variant.save({ session: mongoSession });
+        const idempotencyKey = crypto.createHash('sha256').update(`delivery:${order._id}:${item.retailVariant}:${item.retailLocationId}`).digest('hex');
+        await RetailInventoryMovement.create([{
+          variant: item.retailVariant, outlet: order.outlet, shopifyLocationId: item.retailLocationId,
+          quantityDelta: -Number(item.qty || 0), unitCost: Number(item.unitCostSnapshot || 0), type: 'pos-sale',
+          referenceType: 'sale-transaction', referenceId: String(order._id), idempotencyKey,
+          syncStatus: variant.shopifyVariantId ? 'pending' : 'not-required', createdBy: req.user.id, occurredAt: new Date(),
+        }], { session: mongoSession });
+      }
+      const codTotal = round2((order.deliveryPayments || []).filter((payment) => payment.method === 'cod').reduce((sum, payment) => sum + Number(payment.amount || 0), 0));
+      order.paymentMethod = new Set((order.deliveryPayments || []).map((payment) => payment.method)).size > 1 ? 'split-bill' : (order.deliveryPayments?.[0]?.method === 'online-transfer' ? 'online-transfer' : 'cash');
+      order.session = completionSession._id;
+      order.cashier = req.user.id;
+      order.status = 'completed';
+      order.journalEntryId = (await postSale(order, [], { costOfGoodsSold: order.costOfGoodsSold || 0, storeCreditAmount: 0, deliveryAdvanceAmount: paid, session: mongoSession }))?._id || null;
+      order.settledBy = req.user.id;
+      order.settledAt = new Date();
+      order.codAmount = codTotal;
+      await order.save({ session: mongoSession });
+    });
+  } finally {
+    await mongoSession.endSession();
+  }
+  const fresh = await SaleTransaction.findById(id).populate('customer', 'name phone email').lean();
+  return res.json({ success: true, data: saleResult(fresh) });
+};
+
+export const settleRetailDeliveryCod = async (req, res) => {
+  const id = String(req.params.id || '');
+  if (!mongoose.isValidObjectId(id)) throw fail('Invalid delivery order.', 400);
+  const amount = round2(req.body.amount);
+  if (!Number.isFinite(amount) || amount <= 0) throw fail('Enter a remittance amount greater than zero.', 422);
+  const mongoSession = await getTenantConnection().startSession();
+  let order;
+  try {
+    await mongoSession.withTransaction(async () => {
+      order = await SaleTransaction.findOne({ _id: id, orderType: 'delivery', status: 'completed' }).session(mongoSession);
+      if (!order) throw fail('Completed delivery order not found.', 404);
+      const cashierSession = await activeCashierSessionForOrder(req.user, order);
+      const codTotal = round2((order.deliveryPayments || []).filter((payment) => payment.method === 'cod').reduce((sum, payment) => sum + Number(payment.amount || 0), 0));
+      const settled = round2((order.deliveryCodSettlements || []).reduce((sum, receipt) => sum + Number(receipt.amount || 0), 0));
+      const outstanding = round2(codTotal - settled);
+      if (amount > outstanding + 0.009) throw fail(`Remittance exceeds the outstanding COD of PKR ${outstanding.toLocaleString('en-PK')}.`, 422);
+      const receipt = { amount, reference: String(req.body.reference || '').trim().slice(0, 120), receivedAt: new Date(), receivedBy: req.user.id, session: cashierSession._id };
+      const entry = await postCourierCodSettlement({ transaction: order, amount, createdBy: req.user.id, session: mongoSession });
+      receipt.journalEntryId = entry?._id;
+      order.deliveryCodSettlements.push(receipt);
+      await order.save({ session: mongoSession });
+    });
+  } finally {
+    await mongoSession.endSession();
+  }
+  return res.json({ success: true, data: saleResult(await SaleTransaction.findById(id).lean()) });
 };
 
 export const syncRetailOfflineSales = async (req, res) => {

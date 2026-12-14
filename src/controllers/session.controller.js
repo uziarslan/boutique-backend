@@ -13,7 +13,7 @@ import {
 } from '../services/employeeCredit.service.js';
 import logger from '../utils/logger.js';
 import { getSessionTotals } from '../services/sessionTotals.service.js';
-import { resolveTimezone, startOfLocalDayUtc, endOfLocalDayUtc } from '../utils/timezone.js';
+import { localBusinessDateRange, resolveOutletClock, startOfLocalDayUtc } from '../utils/timezone.js';
 import { getBusinessDate } from '../utils/businessDate.js';
 
 const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
@@ -988,13 +988,10 @@ export const getAllSessions = async (req, res) => {
   if (status && ['open', 'closed'].includes(status)) filter.status = status;
 
   if (dateFrom || dateTo) {
-    // Interpret the `dateFrom`/`dateTo` calendar days in the outlet's timezone
-    // (falling back to the tenant default when no outlet is selected), not the
-    // server's UTC day. Stored `openedAt` instants remain UTC.
-    const tz = await resolveTimezone(outlet);
-    filter.openedAt = {};
-    if (dateFrom) filter.openedAt.$gte = startOfLocalDayUtc(dateFrom, tz);
-    if (dateTo) filter.openedAt.$lte = endOfLocalDayUtc(dateTo, tz);
+    // Interpret filter dates as the outlet's business days, including its
+    // overnight start/end window, rather than server or browser calendar days.
+    const clock = await resolveOutletClock(outlet);
+    filter.openedAt = localBusinessDateRange(dateFrom, dateTo, clock);
   }
 
   const [sessions, total] = await Promise.all([

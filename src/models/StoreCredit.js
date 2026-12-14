@@ -7,6 +7,7 @@ const storeCreditSchema = new mongoose.Schema({
   issuedAmount: { type: Number, required: true, min: 0.01 },
   balance: { type: Number, required: true, min: 0, default: 0 },
   outlet: { type: mongoose.Schema.Types.ObjectId, ref: 'Outlet', required: true },
+  customer: { type: mongoose.Schema.Types.ObjectId, ref: 'Customer', default: null, index: true },
   issuedFromReturn: { type: mongoose.Schema.Types.ObjectId, ref: 'SaleReturn', default: null },
   status: { type: String, enum: ['active', 'redeemed', 'expired', 'void'], default: 'active' },
   expiresAt: { type: Date, default: null },

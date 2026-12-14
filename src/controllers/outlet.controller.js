@@ -208,12 +208,19 @@ export const updateOutlet = async (req, res) => {
     kds: beforeKds,
   };
 
-  const allowedFields = ['name', 'address', 'phone', 'timezone', 'businessDayStart', 'businessDayEnd', 'isActive'];
+  const allowedFields = ['name', 'address', 'phone', 'timezone', 'businessDayStart', 'businessDayEnd', 'retailExchangeWindowDays', 'isActive'];
   allowedFields.forEach((field) => {
     if (req.body[field] !== undefined) {
       outlet[field] = req.body[field];
     }
   });
+  if (req.body.retailExchangeWindowDays !== undefined) {
+    const days = Number(req.body.retailExchangeWindowDays);
+    if (!Number.isInteger(days) || days < 0 || days > 3650) {
+      return res.status(422).json({ success: false, message: 'Exchange period must be between 0 and 3650 days.' });
+    }
+    outlet.retailExchangeWindowDays = days;
+  }
 
   // Handle code separately so it is always stored uppercase/trimmed
   if (req.body.code !== undefined) {

@@ -2,7 +2,7 @@ import mongoose from 'mongoose';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { getPlatformConnection } from '../../db/connections.js';
-import { ACCESS_TOKEN_EXPIRES_IN } from '../../config/authTokens.js';
+import { ACCESS_TOKEN_EXPIRES_IN, getRefreshTokenLifetimeSeconds } from '../../config/authTokens.js';
 
 const adminSchema = new mongoose.Schema(
   {
@@ -36,7 +36,7 @@ adminSchema.methods.generateRefreshToken = function () {
   return jwt.sign(
     { id: this._id, isPlatformAdmin: true },
     process.env.JWT_REFRESH_SECRET,
-    { expiresIn: process.env.JWT_REFRESH_EXPIRES_IN }
+    { expiresIn: getRefreshTokenLifetimeSeconds() }
   );
 };
 

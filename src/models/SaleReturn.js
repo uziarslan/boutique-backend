@@ -25,6 +25,7 @@ const saleReturnSchema = new mongoose.Schema({
   journalEntry: { type: mongoose.Schema.Types.ObjectId, ref: 'JournalEntry', default: null },
   shopifyRefundId: { type: String, trim: true, default: undefined },
   storeCredit: { type: mongoose.Schema.Types.ObjectId, ref: 'StoreCredit', default: null },
+  retailExchange: { type: mongoose.Schema.Types.ObjectId, ref: 'RetailExchange', default: null },
   unitCostReturned: { type: Number, min: 0, default: 0 },
   clientReturnId: { type: String, trim: true, default: undefined },
   createdBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
