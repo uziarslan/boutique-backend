@@ -74,6 +74,7 @@ import {
 } from '../controllers/sale.controller.js';
 import { processRetailSale, syncRetailOfflineSales, createRetailDeliveryOrder, listRetailDeliveryOrders, addRetailDeliveryPayment, completeRetailDeliveryOrder, settleRetailDeliveryCod } from '../controllers/retailPos.controller.js';
 import { getRetailSaleReturnable, processRetailReturn, processRetailExchange, getStoreCredit } from '../controllers/retailReturns.controller.js';
+import { validatePosPromo } from '../controllers/promoCode.controller.js';
 import {
   validate,
   saleSchema,
@@ -109,6 +110,7 @@ router.get('/retail-returnable', protect, allowRoleOrPermission(['cashier', 'own
 router.post('/retail-returns', protect, allowRoleOrPermission(['cashier', 'owner', 'financeManager'], 'pos.sale'), processRetailReturn);
 router.post('/retail-exchanges', protect, allowRoleOrPermission(['cashier', 'owner', 'financeManager'], 'pos.sale'), processRetailExchange);
 router.get('/store-credit/:code', protect, allowRoleOrPermission(['cashier', 'owner', 'financeManager'], 'pos.sale'), getStoreCredit);
+router.post('/promo/validate', protect, requirePermission('pos.applyPromo'), validatePosPromo);
 
 // ─── Session (shift) routes ───────────────────────────────────────────────────
 //

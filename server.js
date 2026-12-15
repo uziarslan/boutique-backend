@@ -155,6 +155,7 @@ import allowanceRoutes from './src/routes/allowance.routes.js';
 import salaryRoutes from './src/routes/salary.routes.js';
 import employeeRoutes from './src/routes/employee.routes.js';
 import customerRoutes from './src/routes/customer.routes.js';
+import promoCodeRoutes from './src/routes/promoCode.routes.js';
 import loyaltyRoutes from './src/routes/loyalty.routes.js';
 import taxConfigRoutes from './src/routes/taxConfig.routes.js';
 import praRoutes from './src/routes/pra.routes.js';
@@ -233,6 +234,7 @@ app.use('/api/salary',          requireFeature('payroll'),    salaryRoutes);
 app.use('/api/assets',          requireFeature('assetAudit'), assetRoutes);
 app.use('/api/users',           usersRoutes); // core — not feature-gated (needed for settings/team)
 app.use('/api/customers',       customerRoutes);
+app.use('/api/promos',         promoCodeRoutes);
 app.use('/api/loyalty',         loyaltyRoutes); // membershipRewards gated inside the router
 app.use('/api/tax',             taxConfigRoutes);
 app.use('/api/pra',             praRoutes);

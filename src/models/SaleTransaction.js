@@ -202,6 +202,14 @@ const saleTransactionSchema = new mongoose.Schema(
     discountAmount: { type: Number, default: 0, min: 0 },
     discountMode: { type: String, enum: ['amount', 'percent'], default: 'amount' },
     discountPercent: { type: Number, default: 0, min: 0 },
+    promo: {
+      type: new mongoose.Schema({
+        id: { type: mongoose.Schema.Types.ObjectId, ref: 'PromoCode' },
+        code: String, name: String, type: String, value: Number,
+        maxDiscount: Number, amount: Number,
+      }, { _id: false }),
+      default: undefined,
+    },
     totalAmount: { type: Number, required: true, min: 0 },
 
     // ── Payment ────────────────────────────────────────────────────────────────

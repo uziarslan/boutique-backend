@@ -14,6 +14,7 @@ import { refreshClosedSessionTotals } from './sale.controller.js';
 import Customer from '../models/Customer.js';
 import StoreCredit from '../models/StoreCredit.js';
 import StoreCreditMovement from '../models/StoreCreditMovement.js';
+import { normalizePromoCode, promoError, quotePromo, redeemPromo } from '../services/promoCode.service.js';
 
 const fail = (message, statusCode = 400, code) => Object.assign(new Error(message), { statusCode, code });
 const round2 = (value) => Math.round((Number(value) + Number.EPSILON) * 100) / 100;
@@ -31,6 +32,12 @@ const saleResult = (transaction) => ({
   discountAmount: transaction.discountAmount,
   discountMode: transaction.discountMode,
   discountPercent: transaction.discountPercent,
+  promo: transaction.promo || null,
+  paymentMethod: transaction.paymentMethod,
+  cashAmount: transaction.cashAmount,
+  cardAmount: transaction.cardAmount,
+  cashTendered: transaction.cashTendered,
+  changeGiven: transaction.changeGiven,
   createdAt: transaction.createdAt,
   offlineSync: transaction.offlineSync,
   orderType: transaction.orderType,
@@ -80,6 +87,9 @@ const normalizeTender = (payload, total) => {
 
 const processSale = async ({ payload, actor, offline = false }) => {
   const clientTransactionId = idText(payload.clientTransactionId);
+  const promoCode = normalizePromoCode(payload.promoCode);
+  if (promoCode && offline) throw promoError('Promo codes require an online checkout.', 'PROMO_ONLINE_REQUIRED', 409);
+  if (promoCode && !actor.hasPermission?.('pos.applyPromo')) throw promoError('You cannot apply promo codes.', 'PROMO_FORBIDDEN', 403);
   if (!clientTransactionId || clientTransactionId.length > 120) throw fail('A valid client transaction ID is required.', 422);
   if (!Array.isArray(payload.items) || payload.items.length < 1 || payload.items.length > 100) throw fail('A sale must contain between 1 and 100 product lines.', 422);
   if (offline && idText(payload.cashierId) !== String(actor.id)) throw fail('This offline sale belongs to another cashier.', 403, 'CASHIER_MISMATCH');
@@ -126,7 +136,7 @@ const processSale = async ({ payload, actor, offline = false }) => {
   }
 
   const variants = await RetailVariant.find({ _id: { $in: [...new Set([...merged.values()].map((line) => line.variantId))] } })
-    .populate('product', 'title')
+    .populate('product', 'title shopifyProductId')
     .lean();
   const variantsById = new Map(variants.map((variant) => [String(variant._id), variant]));
   const prepared = [];
@@ -156,17 +166,28 @@ const processSale = async ({ payload, actor, offline = false }) => {
     });
   }
   const subtotal = round2(prepared.reduce((sum, line) => sum + line.unitPrice * line.quantity, 0));
-  const discountMode = payload.discountMode === 'percent' ? 'percent' : 'amount';
+  let discountMode = payload.discountMode === 'percent' ? 'percent' : 'amount';
   const rawDiscount = Number(discountMode === 'percent' ? (payload.discountPercent ?? payload.discountValue ?? 0) : (payload.discountAmount || 0));
   if (!Number.isFinite(rawDiscount) || rawDiscount < 0 || (discountMode === 'percent' && rawDiscount > 100)) {
     throw fail('Enter a valid discount percentage or amount.', 422);
   }
-  const discountPercent = discountMode === 'percent' ? rawDiscount : 0;
-  const discountAmount = round2(discountMode === 'percent' ? subtotal * discountPercent / 100 : rawDiscount);
+  let discountPercent = discountMode === 'percent' ? rawDiscount : 0;
+  let discountAmount = round2(discountMode === 'percent' ? subtotal * discountPercent / 100 : rawDiscount);
+  let promoQuote = null;
+  if (promoCode) {
+    if (rawDiscount > 0 || Number(payload.discountAmount || 0) > 0) throw promoError('Remove the manual discount before applying a promo code.');
+    promoQuote = await quotePromo({
+      code: promoCode, outletId: outlet._id, customerId, subtotal,
+      lines: prepared.map((line) => ({ product: line.variant.product, unitPrice: line.unitPrice, quantity: line.quantity })),
+    });
+    discountMode = promoQuote.promo.type;
+    discountPercent = discountMode === 'percent' ? promoQuote.promo.value : 0;
+    discountAmount = promoQuote.amount;
+  }
   if (!Number.isFinite(discountAmount) || discountAmount < 0 || discountAmount > subtotal) throw fail('Discount must be between zero and the sale subtotal.', 422);
-  enforceManualDiscountLimit({ cashier: actor, subtotal, orderDiscount: discountAmount });
+  if (!promoQuote) enforceManualDiscountLimit({ cashier: actor, subtotal, orderDiscount: discountAmount });
   const totalAmount = round2(subtotal - discountAmount);
-  if (totalAmount <= 0) throw fail('The sale total must be greater than zero.', 422);
+  if (totalAmount < 0 || (totalAmount === 0 && !promoQuote)) throw fail('The sale total must be greater than zero unless a promo covers it.', 422);
   const deliveryOrder = payload.deliveryOrder === true;
   const deliveryAddressText = String(payload.deliveryAddress || '').trim().slice(0, 500);
   if (deliveryOrder && !deliveryAddressText) throw fail('Enter a delivery address before saving this order.', 422);
@@ -191,11 +212,11 @@ const processSale = async ({ payload, actor, offline = false }) => {
     if (amount > 0) initialPayment = { paymentId: idText(payload.initialPayment?.paymentId) || crypto.randomUUID(), amount, method, reference: String(payload.initialPayment?.reference || '').trim().slice(0, 120), receivedAt: queuedAt };
     tender = { paymentMethod: 'cash', cashAmount: 0, cardAmount: 0, onlineTransferAmount: 0, cashTendered: 0, changeGiven: 0 };
   } else {
-    const tenderPayload = { ...payload, paymentMethod: externalDue === 0 ? 'store-credit' : payload.paymentMethod };
+    const tenderPayload = { ...payload, paymentMethod: externalDue === 0 ? (storeCreditAmount > 0 ? 'store-credit' : 'cash') : payload.paymentMethod, ...(externalDue === 0 ? { cashTendered: 0 } : {}) };
     tender = normalizeTender(tenderPayload, externalDue);
   }
-  const allocatedDiscount = prepared.map((line) => round2(discountAmount * (line.unitPrice * line.quantity) / subtotal));
-  if (allocatedDiscount.length) allocatedDiscount[allocatedDiscount.length - 1] = round2(discountAmount - allocatedDiscount.slice(0, -1).reduce((sum, value) => sum + value, 0));
+  const allocatedDiscount = promoQuote?.allocations || prepared.map((line) => round2(discountAmount * (line.unitPrice * line.quantity) / subtotal));
+  if (!promoQuote && allocatedDiscount.length) allocatedDiscount[allocatedDiscount.length - 1] = round2(discountAmount - allocatedDiscount.slice(0, -1).reduce((sum, value) => sum + value, 0));
 
   const businessDate = getBusinessDate(queuedAt, outlet.timezone || 'Asia/Karachi', outlet.businessDayStart || '00:00', outlet.businessDayEnd || outlet.businessDayStart || '00:00');
   const transactionNumber = await generateTransactionNumber(businessDate);
@@ -249,6 +270,11 @@ const processSale = async ({ payload, actor, offline = false }) => {
         discountAmount,
         discountMode,
         discountPercent,
+        promo: promoQuote ? {
+          id: promoQuote.promo._id, code: promoQuote.promo.code, name: promoQuote.promo.name,
+          type: promoQuote.promo.type, value: promoQuote.promo.value,
+          maxDiscount: promoQuote.promo.maxDiscount, amount: discountAmount,
+        } : undefined,
         totalAmount,
         paymentMethod: deliveryOrder ? 'cash' : tender.paymentMethod,
         cashAmount: deliveryOrder ? 0 : tender.cashAmount,
@@ -277,6 +303,9 @@ const processSale = async ({ payload, actor, offline = false }) => {
         notes: String(payload.notes || '').slice(0, 500),
       }], { session: mongoSession });
       transaction = created;
+      if (promoQuote) {
+        await redeemPromo({ quote: { ...promoQuote, saleTotal: totalAmount }, sale: transaction._id, customerId, outletId: outlet._id, session: mongoSession });
+      }
 
       if (deliveryOrder) {
         if (storeCreditAmount > 0) {

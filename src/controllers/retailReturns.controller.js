@@ -14,6 +14,7 @@ import { getTenantConnection } from '../db/tenantContext.js';
 import { postRetailRefund, postSale } from '../accounting/journalEngine.js';
 import { getBusinessDate } from '../utils/businessDate.js';
 import generateTransactionNumber from '../utils/transactionNumber.js';
+import { returnedLineValue } from '../utils/returnedLineValue.js';
 
 const fail = (message, statusCode = 400, code) => Object.assign(new Error(message), { statusCode, code });
 const round2 = (value) => Math.round((Number(value) + Number.EPSILON) * 100) / 100;
@@ -166,17 +167,16 @@ export const processRetailReturn = async (req, res) => {
         if (!original?.retailVariant) throw fail(`Sale line ${line.originalSaleItemIndex + 1} is not a retail product.`, 422);
         const alreadyReturned = prior.byIndex.get(line.originalSaleItemIndex) || 0;
         if (alreadyReturned + line.quantity > Number(original.qty || 0)) throw fail(`Return quantity exceeds the remaining quantity for ${original.name}.`, 409, 'RETURN_QTY_EXCEEDED');
-        const unitRefund = itemRefundUnit(original);
-        const unitTax = round2(Number(original.taxAmount || 0) / Math.max(1, Number(original.qty || 1)));
-        refundAmount += unitRefund * line.quantity;
-        taxAmount += unitTax * line.quantity;
+        const value = returnedLineValue(original, alreadyReturned, line.quantity);
+        refundAmount += value.gross;
+        taxAmount += value.tax;
         const returnableCost = line.restock && line.condition === 'resalable' ? Number(original.unitCostSnapshot || 0) * line.quantity : 0;
         unitCostReturned += returnableCost;
         savedLines.push({
           variant: original.retailVariant,
           originalSaleItemIndex: line.originalSaleItemIndex,
           quantity: line.quantity,
-          unitRefund: round2(unitRefund - unitTax),
+          unitRefund: value.net / line.quantity,
           restock: line.restock,
           condition: line.condition,
           reason: line.reason,
@@ -349,17 +349,16 @@ export const processRetailExchange = async (req, res) => {
         const original = sale.items[index];
         if (!original?.retailVariant) throw fail(`Sale line ${index + 1} is not a boutique item.`, 422);
         if ((prior.byIndex.get(index) || 0) + quantity > Number(original.qty || 0)) throw fail(`Exchange quantity exceeds the quantity still available for ${original.name}.`, 409, 'RETURN_QTY_EXCEEDED');
-        const unitGross = itemRefundUnit(original);
-        const unitTax = round2(Number(original.taxAmount || 0) / Math.max(1, Number(original.qty || 1)));
+        const value = returnedLineValue(original, prior.byIndex.get(index) || 0, quantity);
         const variant = await RetailVariant.findById(original.retailVariant).session(session);
         if (!variant) throw fail(`Returned product ${original.name} is no longer in the catalog.`, 409);
         const stock = variant.inventoryByLocation.find((entry) => String(entry.outlet || '') === String(sale.outlet));
         if (variant.tracked && !stock) throw fail(`No outlet stock record exists for ${original.name}.`, 409, 'LOCATION_NOT_MAPPED');
-        returnedValue += unitGross * quantity;
-        returnedTax += unitTax * quantity;
+        returnedValue += value.gross;
+        returnedTax += value.tax;
         const unitCost = Number(original.unitCostSnapshot || 0);
         returnedCogs += unitCost * quantity;
-        returnedLines.push({ variant: variant._id, originalSaleItemIndex: index, quantity, unitRefund: round2(unitGross - unitTax), restock: true, condition: 'resalable' });
+        returnedLines.push({ variant: variant._id, originalSaleItemIndex: index, quantity, unitRefund: value.net / quantity, restock: true, condition: 'resalable' });
         if (variant.tracked && stock) {
           stock.available = Number(stock.available || 0) + quantity;
           stock.onHand = Number(stock.onHand || 0) + quantity;

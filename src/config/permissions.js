@@ -42,6 +42,9 @@ export const PERMISSIONS = [
     // Operations
     { key: 'customers.view', owner: true, financeManager: false, purchaseManager: false, receivingStaff: false, cashier: false, rider: false },
     { key: 'customers.edit', owner: true, financeManager: false, purchaseManager: false, receivingStaff: false, cashier: false, rider: false },
+    { key: 'promos.view', owner: true, financeManager: true, purchaseManager: false, receivingStaff: false, cashier: false },
+    { key: 'promos.manage', owner: true, financeManager: false, purchaseManager: false, receivingStaff: false, cashier: false },
+    { key: 'pos.applyPromo', owner: true, financeManager: false, purchaseManager: false, receivingStaff: false, cashier: true },
     { key: 'menu.manage', owner: true, financeManager: false, purchaseManager: false, receivingStaff: false },
     { key: 'inventory.view', owner: true, financeManager: false, purchaseManager: true, receivingStaff: true },
     { key: 'inventory.manage', owner: true, financeManager: false, purchaseManager: true, receivingStaff: true },

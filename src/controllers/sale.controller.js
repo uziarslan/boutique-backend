@@ -22,6 +22,7 @@ import RetailVariant from '../models/RetailVariant.js';
 import RetailInventoryMovement from '../models/RetailInventoryMovement.js';
 import StoreCredit from '../models/StoreCredit.js';
 import StoreCreditMovement from '../models/StoreCreditMovement.js';
+import { releasePromo } from '../services/promoCode.service.js';
 import ChartOfAccounts from '../models/ChartOfAccounts.js';
 import { postSale, postAllowanceSale, postChargeToSalary, reverseJournalEntry } from '../accounting/journalEngine.js';
 import { convertQty } from '../utils/unitConversion.js';
@@ -2636,6 +2637,7 @@ export const cancelHeldOrder = async (req, res) => {
   if (!held) {
     return res.status(409).json({ success: false, message: 'This held order was already cancelled or paid.' });
   }
+  if (held.promo?.id) await releasePromo(held._id);
   await cancelUserRiderAssignment({
     saleId: held._id,
     actor: req.user,
@@ -3252,6 +3254,7 @@ export const voidTransaction = async (req, res) => {
   const pendingPraCredit = initialPraCreditState(transaction, outletClock.pra);
   if (pendingPraCredit) transaction.pra.credit = pendingPraCredit;
   await transaction.save();
+  if (transaction.promo?.id) await releasePromo(transaction._id);
 
   let wasteResult = null;
   if (prepared) {
@@ -3380,6 +3383,7 @@ export const refundTransaction = async (req, res) => {
   const pendingPraCredit = initialPraCreditState(transaction, refundOutlet?.pra);
   if (pendingPraCredit) transaction.pra.credit = pendingPraCredit;
   await transaction.save();
+  if (transaction.promo?.id) await releasePromo(transaction._id);
   await cancelUserRiderAssignment({
     saleId: transaction._id,
     actor: req.user,

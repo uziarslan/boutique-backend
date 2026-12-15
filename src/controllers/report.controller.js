@@ -1792,7 +1792,7 @@ export const getAllSalesTransactions = async (req, res) => {
               status: 1, isRefund: 1, source: 1, orderType: 1, tableNumber: 1,
               items: 1, subtotal: 1, taxAmount: 1, effectiveTaxRate: 1,
               serviceChargeAmount: 1, deliveryChargeAmount: 1,
-              discountAmount: 1, discountMode: 1, discountPercent: 1, totalAmount: 1,
+              discountAmount: 1, discountMode: 1, discountPercent: 1, promo: 1, totalAmount: 1,
               paymentMethod: 1, cashAmount: 1, cardAmount: 1,
               onlineTransferAmount: 1, onlineTransferReference: 1,
               foodPandaAmount: 1, foodPandaOrderNumber: 1, foodPandaReference: 1,
